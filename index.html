@@ -514,7 +514,7 @@ td.tc-amt   { font-weight:700; font-variant-numeric:tabular-nums; }
   <button class="hdr-btn green" onclick="calcRoute()">🗺️ 동선</button>
   <button class="hdr-btn" onclick="exportExcel()">📥 엑셀</button>
   <button class="hdr-btn" onclick="openDataMgr()" style="background:#374151;" title="데이터 관리">🗂️</button>
-  <button class="hdr-btn" onclick="logout()" style="background:#374151;padding:6px 7px;" title="로그아웃">🔒</button>
+  <button class="hdr-btn" onclick="openSettings()" style="background:#374151;padding:6px 7px;" title="설정">⚙️</button>
 </div>
 
 <div class="layout">
@@ -820,6 +820,70 @@ td.tc-amt   { font-weight:700; font-variant-numeric:tabular-nums; }
   </div>
 </div>
 
+<!-- 관리 설정 모달 -->
+<div class="modal-bg" id="settingsModal">
+  <div class="modal" style="width:360px;max-height:85vh;overflow-y:auto;">
+    <h3>⚙️ 관리 설정</h3>
+    <p style="font-size:.78rem;color:var(--muted);margin-bottom:16px;">배송 관리 시스템 설정</p>
+
+    <!-- PIN 변경 -->
+    <div style="background:var(--surface);border-radius:10px;padding:14px;margin-bottom:10px;">
+      <div style="font-weight:800;font-size:.85rem;margin-bottom:10px;">🔒 PIN 번호 변경</div>
+      <div class="field" style="margin-bottom:8px;">
+        <label>현재 PIN</label>
+        <input type="password" id="set_curPin" maxlength="4" inputmode="numeric" pattern="[0-9]*"
+          placeholder="현재 PIN 4자리"
+          style="border:1.5px solid var(--border);border-radius:8px;padding:10px 12px;font-size:1rem;font-family:inherit;width:100%;background:#fff;"
+          oninput="this.value=this.value.replace(/[^0-9]/g,'')">
+      </div>
+      <div class="field" style="margin-bottom:8px;">
+        <label>새 PIN</label>
+        <input type="password" id="set_newPin" maxlength="4" inputmode="numeric" pattern="[0-9]*"
+          placeholder="새 PIN 4자리"
+          style="border:1.5px solid var(--border);border-radius:8px;padding:10px 12px;font-size:1rem;font-family:inherit;width:100%;background:#fff;"
+          oninput="this.value=this.value.replace(/[^0-9]/g,'')">
+      </div>
+      <div class="field" style="margin-bottom:12px;">
+        <label>새 PIN 확인</label>
+        <input type="password" id="set_newPin2" maxlength="4" inputmode="numeric" pattern="[0-9]*"
+          placeholder="새 PIN 다시 입력"
+          style="border:1.5px solid var(--border);border-radius:8px;padding:10px 12px;font-size:1rem;font-family:inherit;width:100%;background:#fff;"
+          oninput="this.value=this.value.replace(/[^0-9]/g,'')">
+      </div>
+      <div id="set_pinMsg" style="font-size:.78rem;min-height:18px;margin-bottom:8px;"></div>
+      <button onclick="doChangePin()"
+        style="width:100%;padding:11px;background:var(--ink2);color:#fff;border:none;border-radius:9px;font-size:.88rem;font-weight:800;font-family:inherit;cursor:pointer;">
+        🔒 PIN 변경하기
+      </button>
+    </div>
+
+    <!-- 로그아웃 -->
+    <div style="background:var(--surface);border-radius:10px;padding:14px;margin-bottom:10px;">
+      <div style="font-weight:800;font-size:.85rem;margin-bottom:6px;">🚪 로그아웃</div>
+      <div style="font-size:.78rem;color:var(--muted);margin-bottom:10px;">현재 기기에서 로그아웃합니다</div>
+      <button onclick="closeSettings();logout();"
+        style="width:100%;padding:11px;background:#ef4444;color:#fff;border:none;border-radius:9px;font-size:.88rem;font-weight:800;font-family:inherit;cursor:pointer;">
+        🚪 로그아웃
+      </button>
+    </div>
+
+    <!-- 앱 정보 -->
+    <div style="background:var(--surface);border-radius:10px;padding:14px;margin-bottom:10px;">
+      <div style="font-weight:800;font-size:.85rem;margin-bottom:8px;">ℹ️ 앱 정보</div>
+      <div style="font-size:.78rem;color:var(--muted);line-height:1.8;">
+        <div>🚐 배송 관리 · 문창전통시장</div>
+        <div>🗄️ Firebase: delivery-23728</div>
+        <div>📡 배송신청: <a href="https://sketchkim-hub.github.io/delivery/request.html" target="_blank" style="color:var(--accent);">request.html</a></div>
+        <div>🚐 기사위치: <a href="https://sketchkim-hub.github.io/delivery/driver.html" target="_blank" style="color:var(--accent);">driver.html</a></div>
+      </div>
+    </div>
+
+    <div class="modal-footer">
+      <button class="btn-cancel" onclick="closeSettings()">닫기</button>
+    </div>
+  </div>
+</div>
+
 <!-- 점포 추가 모달 -->
 <div class="modal-bg" id="storeModal">
   <div class="modal">
@@ -1025,17 +1089,52 @@ async function verifyPin() {
 }
 
 // PIN 변경 함수 (설정에서 호출)
-async function changePin() {
-  const newPin = prompt('새 PIN 4자리를 입력하세요:');
-  if(!newPin || !/^\d{4}$/.test(newPin)) {
-    return toast('4자리 숫자만 입력 가능합니다','err');
-  }
-  const confirm2 = prompt('새 PIN을 다시 입력하세요:');
-  if(newPin !== confirm2) return toast('PIN이 일치하지 않습니다','err');
+function openSettings() {
+  // 입력값 초기화
+  ['set_curPin','set_newPin','set_newPin2'].forEach(id=>{
+    const el=document.getElementById(id); if(el) el.value='';
+  });
+  document.getElementById('set_pinMsg').textContent='';
+  document.getElementById('settingsModal').classList.add('open');
+}
+function closeSettings() {
+  document.getElementById('settingsModal').classList.remove('open');
+}
 
-  if(window._fbSet) await window._fbSet('config/pin', newPin);
-  localStorage.setItem('ds_pin', newPin);
-  toast('✅ PIN이 변경되었습니다','ok');
+async function doChangePin() {
+  const cur  = document.getElementById('set_curPin').value;
+  const np1  = document.getElementById('set_newPin').value;
+  const np2  = document.getElementById('set_newPin2').value;
+  const msg  = document.getElementById('set_pinMsg');
+
+  if(!cur||!np1||!np2) {
+    msg.style.color='var(--accent)'; msg.textContent='❌ 모든 항목을 입력하세요'; return;
+  }
+  if(!/^\d{4}$/.test(np1)) {
+    msg.style.color='var(--accent)'; msg.textContent='❌ PIN은 숫자 4자리여야 합니다'; return;
+  }
+  if(np1!==np2) {
+    msg.style.color='var(--accent)'; msg.textContent='❌ 새 PIN이 일치하지 않습니다'; return;
+  }
+
+  // 현재 PIN 검증
+  let storedPin = DEFAULT_PIN;
+  if(window._fbGet) { const fp=await window._fbGet('config/pin'); if(fp) storedPin=fp; }
+  else storedPin=localStorage.getItem('ds_pin')||DEFAULT_PIN;
+
+  if(cur!==storedPin) {
+    msg.style.color='var(--accent)'; msg.textContent='❌ 현재 PIN이 올바르지 않습니다'; return;
+  }
+
+  // 저장
+  if(window._fbSet) await window._fbSet('config/pin', np1);
+  localStorage.setItem('ds_pin', np1);
+
+  msg.style.color='#16a34a'; msg.textContent='✅ PIN이 변경되었습니다!';
+  ['set_curPin','set_newPin','set_newPin2'].forEach(id=>{
+    const el=document.getElementById(id); if(el) el.value='';
+  });
+  setTimeout(()=>{ msg.textContent=''; }, 3000);
 }
 
 // 로그아웃
