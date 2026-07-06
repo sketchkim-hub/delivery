@@ -1234,6 +1234,23 @@ async function initApp() {
           rows = nr; renderTable(); updateSeq();
         }
       });
+      // 새 날짜 신청 감지 재등록
+      let _lastReqKeys2 = null;
+      window._fbWatch('requests/'+newDate, (reqData)=>{
+        if(!reqData) return;
+        const currentKeys = Object.keys(reqData);
+        if(_lastReqKeys2===null){ _lastReqKeys2=new Set(currentKeys); return; }
+        const newKeys=currentKeys.filter(k=>!_lastReqKeys2.has(k));
+        _lastReqKeys2=new Set(currentKeys);
+        if(!newKeys.length) return;
+        newKeys.forEach(k=>{ if(reqData[k]) addRequestToRows(reqData[k]); });
+        rows.forEach((x,i)=>x.seq=i+1);
+        saveRows(); renderTable(); updateSeq(); rebuildPreviewMarkers();
+        const req=reqData[newKeys[0]];
+        toast(`🔔 새 배송 신청! ${req.name} / ${req.addr}`,'ok');
+        showSyncStatus(`🔔 새 배송 신청 추가됨!`);
+        setTimeout(()=>showSyncStatus(''),4000);
+      });
     }
 
     showSyncStatus('✅ '+newDate+' 로드 완료');
@@ -1258,21 +1275,85 @@ async function initApp() {
     setupRouteSync(dateKey);
 
     // ── 상인 배송 신청 실시간 감지 ──
-    window._fbWatch('requests_rows/'+dateKey, (reqData)=>{
+    // requests 경로를 감지해서 새 신청 즉시 알림 + 자동 추가
+    let _lastReqKeys = null;
+    window._fbWatch('requests/'+dateKey, (reqData)=>{
       if(!reqData) return;
-      const reqRows = Object.values(reqData);
-      const existing = rows.filter(r=>r.fromRequest);
-      const newReqs = reqRows.filter(r=>
-        !existing.some(e=>e.groupId===r.groupId && e.name===r.name)
-      );
-      if(!newReqs.length) return;
-      newReqs.forEach(r=>{ r.seq=rows.length+1; rows.push(r); });
-      rows.forEach((x,i)=>x.seq=i+1);
-      saveRows(); renderTable(); updateSeq();
-      rebuildPreviewMarkers();
-      showSyncStatus(`🔔 새 배송 신청 ${newReqs.length}건 추가됨!`);
-      setTimeout(()=>showSyncStatus(''),4000);
-      toast(`🔔 새 배송 신청 ${newReqs.length}건이 추가되었습니다`,'ok');
+      const currentKeys = Object.keys(reqData);
+
+      // 초기 로드 시 기존 키 저장 (알림 없이)
+      if(_lastReqKeys === null) {
+        _lastReqKeys = new Set(currentKeys);
+        // 초기 로드 시 rows에 없는 신청건 자동 추가
+        currentKeys.forEach(k=>{
+          const req = reqData[k];
+          if(!req || rows.some(r=>r.fromRequest && r.name===req.name && r.addr===req.addr)) return;
+          addRequestToRows(req);
+        });
+        if(rows.length) { renderTable(); updateSeq(); saveRows(); }
+        return;
+      }
+
+      // 새로 추가된 키만 감지
+      const newKeys = currentKeys.filter(k=>!_lastReqKeys.has(k));
+      _lastReqKeys = new Set(currentKeys);
+      if(!newKeys.length) return;
+
+      // 새 신청 처리
+      let added = 0;
+      newKeys.forEach(k=>{
+        const req = reqData[k];
+        if(!req) return;
+        addRequestToRows(req);
+        added++;
+      });
+
+      if(added > 0) {
+        rows.forEach((x,i)=>x.seq=i+1);
+        saveRows(); renderTable(); updateSeq();
+        rebuildPreviewMarkers();
+
+        const req = reqData[newKeys[0]];
+        const msg = `🔔 새 배송 신청! ${req.store||''} · ${req.name} (${req.addr})`;
+
+        showSyncStatus(`🔔 새 배송 신청 ${added}건 추가됨!`);
+        setTimeout(()=>showSyncStatus(''), 5000);
+        toast(msg, 'ok');
+
+        // 브라우저 알림 (포그라운드)
+        if(Notification.permission === 'granted') {
+          new Notification('🛒 새 배송 신청!', {
+            body: `${req.name} / ${req.addr} (${req.time||''})`,
+            tag: 'new-request-'+Date.now()
+          });
+        }
+      }
+    });
+  }
+
+  // 신청 데이터를 rows에 추가하는 헬퍼
+  function addRequestToRows(req) {
+    const addList = (req.goods && Array.isArray(req.goods) && req.goods.length)
+      ? req.goods : [{name: req.goods||'-', item:'-'}];
+    const groupId = Date.now() + Math.random()*1000|0;
+    addList.forEach((g, gi)=>{
+      rows.push({
+        seq: rows.length+1,
+        date: req.date,
+        store: req.store||'요청',
+        name: req.name,
+        phone: req.phone||'',
+        goods: typeof g==='object' ? (g.name||'-') : (g||'-'),
+        item: typeof g==='object' ? (g.item||'-') : '-',
+        amt: gi===0 ? (req.amt||'') : '',
+        box: gi===0 ? (req.box||'-') : '',
+        addr: req.addr||'-',
+        gu: req.gu||'-',
+        time: req.time||'-',
+        groupId, groupFirst: gi===0,
+        groupSize: addList.length,
+        fromRequest: true
+      });
     });
   }
 
