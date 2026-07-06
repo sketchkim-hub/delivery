@@ -510,11 +510,10 @@ td.tc-amt   { font-weight:700; font-variant-numeric:tabular-nums; }
   <div id="syncStatus" style="display:none;font-size:.65rem;background:rgba(255,255,255,.15);padding:2px 7px;border-radius:10px;white-space:nowrap;flex-shrink:0;"></div>
   <div class="hdr-date" id="hdrDate"></div>
   <button id="notiBtn" onclick="enableNotification()" style="display:none;background:#f59e0b;color:#fff;border:none;padding:5px 8px;border-radius:6px;font-size:.65rem;font-weight:700;font-family:inherit;cursor:pointer;white-space:nowrap;flex-shrink:0;">🔔</button>
-  <button class="hdr-btn purple" style="background:#7c3aed;" onclick="openHistoryModal()">📂</button>
+  <button class="hdr-btn" style="background:#7c3aed;" onclick="openHistoryModal()">📂</button>
   <button class="hdr-btn green" onclick="calcRoute()">🗺️ 동선</button>
   <button class="hdr-btn" onclick="exportExcel()">📥 엑셀</button>
-  <button class="hdr-btn" onclick="openDataMgr()" style="background:#374151;" title="데이터 관리">🗂️</button>
-  <button class="hdr-btn" onclick="openSettings()" style="background:#374151;padding:6px 7px;" title="설정">⚙️</button>
+  <button class="hdr-btn" onclick="openSettings()" style="background:#374151;padding:6px 9px;" title="설정">⚙️</button>
 </div>
 
 <div class="layout">
@@ -825,6 +824,16 @@ td.tc-amt   { font-weight:700; font-variant-numeric:tabular-nums; }
   <div class="modal" style="width:360px;max-height:85vh;overflow-y:auto;">
     <h3>⚙️ 관리 설정</h3>
     <p style="font-size:.78rem;color:var(--muted);margin-bottom:16px;">배송 관리 시스템 설정</p>
+
+    <!-- 데이터 관리 -->
+    <div style="background:var(--surface);border-radius:10px;padding:14px;margin-bottom:10px;">
+      <div style="font-weight:800;font-size:.85rem;margin-bottom:6px;">🗂️ 데이터 관리</div>
+      <div style="font-size:.78rem;color:var(--muted);margin-bottom:10px;">월별 배송 데이터 조회 및 삭제</div>
+      <button onclick="closeSettings();openDataMgr();"
+        style="width:100%;padding:11px;background:var(--ink2);color:#fff;border:none;border-radius:9px;font-size:.88rem;font-weight:800;font-family:inherit;cursor:pointer;">
+        🗂️ 데이터 관리 열기
+      </button>
+    </div>
 
     <!-- PIN 변경 -->
     <div style="background:var(--surface);border-radius:10px;padding:14px;margin-bottom:10px;">
