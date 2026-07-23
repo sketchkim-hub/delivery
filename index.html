@@ -676,9 +676,28 @@ td.tc-amt   { font-weight:700; font-variant-numeric:tabular-nums; }
     <button id="tblFilterAM"  class="tbl-filter-btn"   onclick="setTableFilter('am')">오전 <span id="tfCntAM">0</span></button>
     <button id="tblFilterPM"  class="tbl-filter-btn"   onclick="setTableFilter('pm')">오후 <span id="tfCntPM">0</span></button>
   </div>
+  <!-- 일괄 작업 바 (선택 시 표시) -->
+  <div id="bulkBar" style="display:none;padding:8px 12px;background:#1a1a2e;color:#fff;display:none;align-items:center;gap:8px;flex-wrap:wrap;">
+    <span id="bulkCount" style="font-size:.8rem;font-weight:700;flex-shrink:0;">0건 선택됨</span>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-left:auto;">
+      <button onclick="bulkChangeDate()" style="padding:6px 10px;background:#f59e0b;color:#fff;border:none;border-radius:7px;font-size:.75rem;font-weight:700;font-family:inherit;cursor:pointer;touch-action:manipulation;">
+        📅 날짜 변경
+      </button>
+      <button onclick="bulkChangeTime()" style="padding:6px 10px;background:#8b5cf6;color:#fff;border:none;border-radius:7px;font-size:.75rem;font-weight:700;font-family:inherit;cursor:pointer;touch-action:manipulation;">
+        🕐 시간 변경
+      </button>
+      <button onclick="bulkDelete()" style="padding:6px 10px;background:#ef4444;color:#fff;border:none;border-radius:7px;font-size:.75rem;font-weight:700;font-family:inherit;cursor:pointer;touch-action:manipulation;">
+        🗑 일괄 삭제
+      </button>
+      <button onclick="clearSelection()" style="padding:6px 10px;background:rgba(255,255,255,.2);color:#fff;border:none;border-radius:7px;font-size:.75rem;font-weight:700;font-family:inherit;cursor:pointer;touch-action:manipulation;">
+        ✕ 선택 해제
+      </button>
+    </div>
+  </div>
   <div class="tbl-wrap">
     <table>
       <thead><tr>
+        <th style="width:32px;"><input type="checkbox" id="chkAll" onchange="toggleAllCheck(this.checked)" style="cursor:pointer;width:14px;height:14px;"></th>
         <th>순번</th><th>날짜</th><th>배송시간</th><th>점포</th><th>고객명</th>
         <th>물품</th><th>주소</th><th>금액</th><th>품목</th><th>상자</th><th>지역구</th><th></th>
       </tr></thead>
@@ -2204,14 +2223,20 @@ function renderTable() {
   const filtered = getFilteredRows();
 
   if(!filtered.length) {
-    tb.innerHTML=`<tr><td colspan="12"><div class="empty-state"><div class="ei">${rows.length?'🔍':'📦'}</div><p>${rows.length?'해당 배송이 없습니다':'왼쪽에서 정보를 입력하세요'}</p></div></td></tr>`;
+    tb.innerHTML=`<tr><td colspan="13"><div class="empty-state"><div class="ei">${rows.length?'🔍':'📦'}</div><p>${rows.length?'해당 배송이 없습니다':'왼쪽에서 정보를 입력하세요'}</p></div></td></tr>`;
   } else {
     tb.innerHTML = filtered.map((r,i)=>{
-      const origIdx = rows.indexOf(r); // 원래 인덱스 (수정/삭제용)
+      const origIdx = rows.indexOf(r);
       const grp = r.groupId && r.groupSize>1;
       const isF = r.groupFirst;
       const gl = `border-left:3px solid ${isF?'var(--accent)':'#f0c0a8'};`;
-      return `<tr>
+      const isChecked = window._selectedIdx && window._selectedIdx.has(origIdx);
+      return `<tr style="${isChecked?'background:#eff6ff;':''}" onclick="handleRowClick(event,${origIdx})" data-idx="${origIdx}">
+        <td style="width:32px;text-align:center;" onclick="event.stopPropagation()">
+          <input type="checkbox" class="row-chk" data-idx="${origIdx}" ${isChecked?'checked':''}
+            onchange="toggleRowCheck(${origIdx},this.checked)"
+            style="cursor:pointer;width:14px;height:14px;">
+        </td>
         <td style="${gl}font-size:.7rem;color:var(--muted);">${r.seq}</td>
         <td style="font-size:.75rem;">${grp&&!isF?'':r.date}</td>
         <td style="font-size:.72rem;font-weight:700;line-height:1.4;max-width:44px;">${
@@ -2242,8 +2267,119 @@ function renderTable() {
 }
 
 // ════════════════════════════════════
-//  행 수정
+//  일괄 선택 & 작업
 // ════════════════════════════════════
+window._selectedIdx = new Set();
+
+function toggleRowCheck(idx, checked) {
+  if(checked) window._selectedIdx.add(idx);
+  else window._selectedIdx.delete(idx);
+  updateBulkBar();
+}
+
+function toggleAllCheck(checked) {
+  const filtered = getFilteredRows();
+  filtered.forEach(r=>{ const i=rows.indexOf(r); checked?window._selectedIdx.add(i):window._selectedIdx.delete(i); });
+  renderTable(); // 체크박스 상태 반영
+  updateBulkBar();
+}
+
+function clearSelection() {
+  window._selectedIdx.clear();
+  const chkAll = document.getElementById('chkAll');
+  if(chkAll) chkAll.checked = false;
+  renderTable();
+  updateBulkBar();
+}
+
+function updateBulkBar() {
+  const bar = document.getElementById('bulkBar');
+  const cnt = document.getElementById('bulkCount');
+  const n = window._selectedIdx.size;
+  if(!bar) return;
+  if(n > 0) {
+    bar.style.display = 'flex';
+    cnt.textContent = n + '건 선택됨';
+  } else {
+    bar.style.display = 'none';
+  }
+  // 전체 선택 체크박스 상태 업데이트
+  const filtered = getFilteredRows();
+  const chkAll = document.getElementById('chkAll');
+  if(chkAll) chkAll.checked = filtered.length > 0 && filtered.every(r=>window._selectedIdx.has(rows.indexOf(r)));
+}
+
+// 행 클릭으로 체크박스 토글 (체크박스 외 셀 클릭)
+function handleRowClick(e, idx) {
+  if(e.target.type==='checkbox' || e.target.tagName==='BUTTON' || e.target.closest('button')) return;
+  const checked = !window._selectedIdx.has(idx);
+  if(checked) window._selectedIdx.add(idx);
+  else window._selectedIdx.delete(idx);
+  // 해당 행 체크박스 업데이트
+  const chk = document.querySelector(`.row-chk[data-idx="${idx}"]`);
+  if(chk) chk.checked = checked;
+  const tr = chk ? chk.closest('tr') : null;
+  if(tr) tr.style.background = checked ? '#eff6ff' : '';
+  updateBulkBar();
+}
+
+// ── 일괄 날짜 변경 ──
+async function bulkChangeDate() {
+  const n = window._selectedIdx.size;
+  if(!n) return;
+  const newDate = prompt(`선택한 ${n}건의 날짜를 변경합니다.\n새 날짜를 입력하세요 (예: 2026-07-24):`);
+  if(!newDate || !/^\d{4}-\d{2}-\d{2}$/.test(newDate)) {
+    if(newDate) toast('날짜 형식이 올바르지 않습니다 (예: 2026-07-24)','err');
+    return;
+  }
+  if(!confirm(`선택한 ${n}건의 날짜를 ${newDate}로 변경하시겠습니까?`)) return;
+  window._selectedIdx.forEach(i=>{ if(rows[i]) rows[i].date = newDate; });
+  rows.forEach((x,i)=>x.seq=i+1);
+  clearSelection();
+  await saveRows();
+  renderTable(); updateSeq();
+  toast(`✅ ${n}건 날짜 → ${newDate} 변경 완료`,'ok');
+}
+
+// ── 일괄 시간 변경 ──
+async function bulkChangeTime() {
+  const n = window._selectedIdx.size;
+  if(!n) return;
+  const choice = confirm(`선택한 ${n}건의 배송시간을 변경합니다.\n\n확인 → 오전 9:10\n취소 → 오후 1:10`);
+  const newTime = choice ? '오전 9:10' : '오후 1:10';
+  window._selectedIdx.forEach(i=>{ if(rows[i]) rows[i].time = newTime; });
+  rows.forEach((x,i)=>x.seq=i+1);
+  clearSelection();
+  await saveRows();
+  renderTable(); updateSeq();
+  toast(`✅ ${n}건 시간 → ${newTime} 변경 완료`,'ok');
+}
+
+// ── 일괄 삭제 ──
+async function bulkDelete() {
+  const n = window._selectedIdx.size;
+  if(!n) return;
+  if(!confirm(`선택한 ${n}건을 삭제하시겠습니까?\n이 작업은 되돌릴 수 없습니다.`)) return;
+
+  // 묶음 그룹 전체 포함
+  const toDelete = new Set();
+  window._selectedIdx.forEach(i=>{
+    const r = rows[i];
+    if(!r) return;
+    if(r.groupId) {
+      rows.forEach((x,j)=>{ if(x.groupId===r.groupId) toDelete.add(j); });
+    } else {
+      toDelete.add(i);
+    }
+  });
+  rows = rows.filter((_,i)=>!toDelete.has(i));
+  rows.forEach((x,i)=>x.seq=i+1);
+  clearSelection();
+  await saveRows();
+  renderTable(); updateSeq();
+  rebuildPreviewMarkers();
+  toast(`✅ ${n}건 삭제 완료`,'ok');
+}
 let _editGroupId = null; // 수정 중인 groupId
 
 function editRow(i) {
