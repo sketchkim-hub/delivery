@@ -29,17 +29,36 @@ const app = initializeApp(firebaseConfig);
 const db  = getDatabase(app);
 
 window._fbSet = async (path, data) => {
+  if(!window._fbPathAllowed?.(path, 'set')) {
+    console.warn('Firebase 저장 차단:', path);
+    if(window.toast) window.toast('⚠️ 잘못된 경로라 저장하지 않았습니다','err');
+    return false;
+  }
   try { await set(ref(db, path), data); return true; }
   catch(e) { console.warn('Firebase 저장 실패:', e); return false; }
 };
 window._fbGet = async (path) => {
+  if(!window._fbPathAllowed?.(path, 'get')) {
+    console.warn('Firebase 로드 차단:', path);
+    return null;
+  }
   try {
     const snap = await get(ref(db, path));
     return snap.exists() ? snap.val() : null;
   } catch(e) { console.warn('Firebase 로드 실패:', e); return null; }
 };
+// 구독 해제 함수를 반환한다. 날짜가 바뀌면 반드시 호출해 이전 경로 콜백을 끊는다.
 window._fbWatch = (path, cb) => {
-  onValue(ref(db, path), snap => cb(snap.exists() ? snap.val() : null));
+  if(!window._fbPathAllowed?.(path, 'watch')) {
+    console.warn('Firebase 감지 차단:', path);
+    return () => {};
+  }
+  const dbRef = ref(db, path);
+  const unsub = onValue(dbRef, snap => {
+    try { cb(snap.exists() ? snap.val() : null); }
+    catch(e) { console.warn('Firebase 감지 콜백 오류:', path, e); }
+  });
+  return () => { try { unsub(); } catch(e) { console.warn('Firebase 감지 해제 실패:', path, e); } };
 };
 
 // ── FCM 푸시 알림 설정 ──
@@ -965,25 +984,180 @@ function todayKey() {
   return kst.toISOString().slice(0,10);
 }
 
+// 날짜 칸이 비면 'rows/' 가 rows 루트로 합쳐진다. YYYY-MM-DD 만 허용한다.
+const DATE_KEY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+const DATE_SCOPED_ROOTS = new Set(['rows','done','requests','route_order','driver_location','requests_rows']);
+const ROW_SCALAR_KEYS = ['name','store','addr','goods','phone','seq','gu','time','item','box','amt','date','groupId'];
+
+function isValidDateKey(key) {
+  if(typeof key !== 'string') return false;
+  const m = DATE_KEY_RE.exec(key);
+  if(!m) return false;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  if(mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d;
+}
+
+function activeDateKey() {
+  const el = document.getElementById('fDate');
+  const v = el ? el.value : '';
+  return isValidDateKey(v) ? v : null;
+}
+
+// 끝 슬래시(rows/)와 날짜 없는 루트 저장·감지를 막는다. rows 전체 읽기(get)만 이력용으로 허용.
+window._fbPathAllowed = function(path, op) {
+  if(typeof path !== 'string') return false;
+  const trimmed = path.trim();
+  if(!trimmed || trimmed.endsWith('/') || trimmed.includes('//')) return false;
+  const parts = trimmed.split('/');
+  if(!DATE_SCOPED_ROOTS.has(parts[0])) return true;
+  if(parts.length === 1) return op === 'get';
+  if(parts.length === 2) return isValidDateKey(parts[1]);
+  return false;
+};
+
+function textOf(v) {
+  if(v == null || typeof v === 'object') return '';
+  return String(v).trim();
+}
+
+// 배송 행은 평범한 객체여야 한다. 배열(날짜 목록이 한 칸에 들어간 경우)은 행이 아니다.
+function isDeliveryRow(r) {
+  if(!r || typeof r !== 'object' || Array.isArray(r)) return false;
+  const vals = Object.values(r);
+  if(vals.length > 0 && vals.every(v => Array.isArray(v))) return false;
+  return ROW_SCALAR_KEYS.some(k => r[k] != null && typeof r[k] !== 'object');
+}
+
+function normalizeRows(data) {
+  if(data == null) return { rows: [], dropped: 0 };
+  let list;
+  if(Array.isArray(data)) list = data;
+  else if(typeof data === 'object') list = Object.values(data);
+  else return { rows: [], dropped: 1 };
+  const out = [];
+  let dropped = 0;
+  for(const item of list) {
+    if(isDeliveryRow(item)) out.push(item);
+    else dropped++;
+  }
+  return { rows: out, dropped };
+}
+
+function safeRows(data) {
+  return normalizeRows(data).rows;
+}
+
+function eachCustomerRow(data, fn) {
+  safeRows(data).forEach(r => {
+    try {
+      if(!(r.groupFirst || !r.groupId)) return;
+      const name = textOf(r.name);
+      if(!name) return;
+      fn(r, name);
+    } catch(e) { console.warn('이력 행 건너뜀:', e); }
+  });
+}
+
+const _watchUnsubs = Object.create(null);
+let _rowsEpoch = 0;
+
+function stopWatch(slot) {
+  const unsub = _watchUnsubs[slot];
+  if(typeof unsub === 'function') {
+    try { unsub(); } catch(e) { console.warn('감지 해제 실패:', slot, e); }
+  }
+  delete _watchUnsubs[slot];
+}
+
+function stopDateWatches() {
+  ['rows','requests','done','route_order','driver'].forEach(stopWatch);
+}
+
+function startWatch(slot, path, cb) {
+  stopWatch(slot);
+  if(!window._fbWatch) return;
+  const unsub = window._fbWatch(path, cb);
+  if(typeof unsub === 'function') _watchUnsubs[slot] = unsub;
+}
+
+function readLocalRows(dateKey) {
+  try { return JSON.parse(localStorage.getItem('ds2_rows_'+dateKey) || 'null'); }
+  catch(e) { return null; }
+}
+
 // ── 날짜별 행 저장 (Firebase + localStorage 이중 저장) ──
 async function saveRows() {
-  const key = document.getElementById('fDate').value || todayKey();
-  localStorage.setItem('ds2_rows_'+key, JSON.stringify(rows));
-  if(window._fbSet) await window._fbSet('rows/'+key, rows.length ? rows : null);
+  const key = activeDateKey();
+  if(!key) {
+    toast('날짜가 올바르지 않아 저장하지 않았습니다','err');
+    return false;
+  }
+  const { rows: clean, dropped } = normalizeRows(rows);
+  if(dropped > 0 && clean.length === 0) {
+    rows = [];
+    renderTable();
+    updateSeq();
+    toast('⚠️ 정상 배송 행이 없어 저장을 중단했습니다','err');
+    return false;
+  }
+  if(dropped > 0) {
+    rows = clean;
+    toast(`⚠️ 비정상 데이터 ${dropped}건은 저장하지 않았습니다`,'err');
+  }
+  localStorage.setItem('ds2_rows_'+key, JSON.stringify(clean));
+  if(window._fbSet) {
+    const ok = await window._fbSet('rows/'+key, clean.length ? clean : null);
+    if(!ok) return false;
+  }
+  return true;
 }
 
 // ── 날짜별 행 로드 ──
 async function loadRows(dateKey) {
-  // Firebase 우선, 실패 시 localStorage
+  const epoch = ++_rowsEpoch;
+  if(!isValidDateKey(dateKey)) {
+    rows = [];
+    return false;
+  }
+  let raw = null;
+  let fromRemote = false;
   if(window._fbGet) {
-    const fbData = await window._fbGet('rows/'+dateKey);
-    if(fbData) {
-      rows = Array.isArray(fbData) ? fbData : Object.values(fbData);
-      localStorage.setItem('ds2_rows_'+dateKey, JSON.stringify(rows));
-      return;
+    raw = await window._fbGet('rows/'+dateKey);
+    fromRemote = raw != null;
+  }
+  if(epoch !== _rowsEpoch) return false;
+  const live = document.getElementById('fDate')?.value;
+  if(live && live !== dateKey) return false;
+
+  let normalized;
+  if(!fromRemote) {
+    normalized = normalizeRows(readLocalRows(dateKey) ?? []);
+  } else {
+    normalized = normalizeRows(raw);
+    // 서버 노드가 날짜 전체 덤프처럼 전부 비정상이면, 이 기기에 남은 정상 목록을 유지한다.
+    if(normalized.dropped > 0 && normalized.rows.length === 0) {
+      const localNorm = normalizeRows(readLocalRows(dateKey));
+      if(localNorm.rows.length) {
+        normalized = { rows: localNorm.rows, dropped: normalized.dropped };
+        toast('⚠️ 서버 데이터가 손상되어 이 기기의 정상 목록을 표시합니다','err');
+      } else {
+        toast('⚠️ 이 날짜 데이터가 손상되어 빈 목록으로 표시합니다','err');
+      }
+    } else if(normalized.dropped > 0) {
+      toast(`⚠️ 손상된 항목 ${normalized.dropped}건을 제외하고 불러왔습니다`,'err');
     }
   }
-  rows = JSON.parse(localStorage.getItem('ds2_rows_'+dateKey) || '[]');
+  if(!fromRemote && normalized.dropped > 0) {
+    toast(`⚠️ 손상된 항목 ${normalized.dropped}건을 제외하고 불러왔습니다`,'err');
+  }
+  if(epoch !== _rowsEpoch) return false;
+  rows = normalized.rows;
+  if(normalized.dropped === 0 || normalized.rows.length > 0) {
+    try { localStorage.setItem('ds2_rows_'+dateKey, JSON.stringify(normalized.rows)); } catch(e) {}
+  }
+  return true;
 }
 
 // ── 점포 저장 ──
@@ -1213,10 +1387,99 @@ async function initApp() {
     }
   }, 2000);
 
+  // 이 날짜의 실시간 감지. 같은 슬롯에 다시 걸면 이전 날짜 리스너를 먼저 해제한다.
+  function attachDateWatches(watchDate) {
+    if(!isValidDateKey(watchDate)) {
+      stopDateWatches();
+      return;
+    }
+    stopDateWatches();
+    if(!window._fbWatch) return;
+
+    startWatch('rows', 'rows/'+watchDate, (data)=>{
+      if(document.getElementById('fDate').value !== watchDate) return;
+      if(!data) return;
+      const { rows: nr, dropped } = normalizeRows(data);
+      // 날짜 전체가 한 칸에 들어간 스냅샷은 현재 화면을 덮어쓰지 않는다.
+      if(dropped > 0 && nr.length === 0) {
+        showSyncStatus('⚠️ 손상된 데이터는 반영하지 않았습니다');
+        setTimeout(()=>showSyncStatus(''), 2500);
+        return;
+      }
+      let same = false;
+      try { same = JSON.stringify(nr) === JSON.stringify(rows); } catch(e) { same = false; }
+      if(!same) {
+        rows = nr;
+        renderTable(); updateSeq();
+        if(dropped > 0) toast(`⚠️ 손상된 항목 ${dropped}건을 제외했습니다`,'err');
+        showSyncStatus('🔄 다른 기기에서 업데이트됨');
+        setTimeout(()=>showSyncStatus(''), 2000);
+      }
+    });
+
+    setupRouteSync(watchDate);
+    startDriverWatch(watchDate);
+
+    let lastReqKeys = null;
+    startWatch('requests', 'requests/'+watchDate, (reqData)=>{
+      if(document.getElementById('fDate').value !== watchDate) return;
+      if(!reqData || typeof reqData !== 'object' || Array.isArray(reqData)) return;
+      const currentKeys = Object.keys(reqData);
+
+      if(lastReqKeys === null) {
+        lastReqKeys = new Set(currentKeys);
+        let added = 0;
+        currentKeys.forEach(k=>{
+          const req = reqData[k];
+          if(!req || typeof req !== 'object' || Array.isArray(req)) return;
+          if(rows.some(r=>r && r.fromRequest && r.name===req.name && r.addr===req.addr)) return;
+          addRequestToRows(req);
+          added++;
+        });
+        if(added) { renderTable(); updateSeq(); saveRows(); }
+        return;
+      }
+
+      const newKeys = currentKeys.filter(k=>!lastReqKeys.has(k));
+      lastReqKeys = new Set(currentKeys);
+      if(!newKeys.length) return;
+
+      let added = 0;
+      newKeys.forEach(k=>{
+        const req = reqData[k];
+        if(!req || typeof req !== 'object' || Array.isArray(req)) return;
+        addRequestToRows(req);
+        added++;
+      });
+
+      if(added > 0) {
+        rows.forEach((x,i)=>x.seq=i+1);
+        saveRows(); renderTable(); updateSeq();
+        try { rebuildPreviewMarkers(); } catch(e) { console.warn(e); }
+
+        const req = reqData[newKeys[0]] || {};
+        const msg = `🔔 새 배송 신청! ${req.store||''} · ${req.name||''} (${req.addr||''})`;
+        showSyncStatus(`🔔 새 배송 신청 ${added}건 추가됨!`);
+        setTimeout(()=>showSyncStatus(''), 5000);
+        toast(msg, 'ok');
+
+        if(typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          try {
+            new Notification('🛒 새 배송 신청!', {
+              body: `${req.name||''} / ${req.addr||''} (${req.time||''})`,
+              tag: 'new-request-'+Date.now()
+            });
+          } catch(e) {}
+        }
+      }
+    });
+  }
+
   // 날짜 변경 시 해당 날짜 데이터 로드
   document.getElementById('fDate').addEventListener('change', async (e)=>{
     const newDate = e.target.value;
-    showSyncStatus('⏳ '+newDate+' 로드 중...');
+    // 이전 날짜 콜백이 새 날짜 화면·저장을 덮어쓰지 않도록 먼저 해제한다.
+    stopDateWatches();
 
     // 이전 날짜 동선/마커 완전 초기화
     clearMarkers();
@@ -1235,120 +1498,27 @@ async function initApp() {
       _map.setLevel(5);
     }
 
+    if(!isValidDateKey(newDate)) {
+      rows = [];
+      renderTable(); updateSeq();
+      showSyncStatus('⚠️ 날짜를 선택하세요');
+      toast('날짜가 비어 있거나 형식이 올바르지 않습니다','err');
+      return;
+    }
+
+    showSyncStatus('⏳ '+newDate+' 로드 중...');
     await loadRows(newDate);
+    if(document.getElementById('fDate').value !== newDate) return;
     renderTable(); updateSeq();
 
-    // 새 날짜 미리보기 마커 표시
     if(rows.length) setTimeout(rebuildPreviewMarkers, 500);
-
-    // 새 날짜 실시간 감지 재등록
-    // 새 날짜 실시간 감지 재등록
-    if(window._fbWatch) {
-      window._syncCache = { done: null, order: null };
-      setupRouteSync(newDate);
-      window._fbWatch('rows/'+newDate, (data)=>{
-        if(!data) return;
-        const nr = Array.isArray(data) ? data : Object.values(data);
-        if(JSON.stringify(nr) !== JSON.stringify(rows)) {
-          rows = nr; renderTable(); updateSeq();
-        }
-      });
-      // 새 날짜 신청 감지 재등록
-      let _lastReqKeys2 = null;
-      window._fbWatch('requests/'+newDate, (reqData)=>{
-        if(!reqData) return;
-        const currentKeys = Object.keys(reqData);
-        if(_lastReqKeys2===null){ _lastReqKeys2=new Set(currentKeys); return; }
-        const newKeys=currentKeys.filter(k=>!_lastReqKeys2.has(k));
-        _lastReqKeys2=new Set(currentKeys);
-        if(!newKeys.length) return;
-        newKeys.forEach(k=>{ if(reqData[k]) addRequestToRows(reqData[k]); });
-        rows.forEach((x,i)=>x.seq=i+1);
-        saveRows(); renderTable(); updateSeq(); rebuildPreviewMarkers();
-        const req=reqData[newKeys[0]];
-        toast(`🔔 새 배송 신청! ${req.name} / ${req.addr}`,'ok');
-        showSyncStatus(`🔔 새 배송 신청 추가됨!`);
-        setTimeout(()=>showSyncStatus(''),4000);
-      });
-    }
+    attachDateWatches(newDate);
 
     showSyncStatus('✅ '+newDate+' 로드 완료');
     setTimeout(()=>showSyncStatus(''), 2000);
   });
 
-  // Firebase 실시간 감지 (다른 기기에서 변경 시 자동 반영)
-  if(window._fbWatch) {
-    // 배송 목록 실시간 감지
-    window._fbWatch('rows/'+dateKey, (data)=>{
-      if(!data) return;
-      const newRows = Array.isArray(data) ? data : Object.values(data);
-      if(JSON.stringify(newRows) !== JSON.stringify(rows)) {
-        rows = newRows;
-        renderTable(); updateSeq();
-        showSyncStatus('🔄 다른 기기에서 업데이트됨');
-        setTimeout(()=>showSyncStatus(''), 2000);
-      }
-    });
-
-    // 완료 상태 + 동선 순서 통합 실시간 감지
-    setupRouteSync(dateKey);
-
-    // ── 상인 배송 신청 실시간 감지 ──
-    // requests 경로를 감지해서 새 신청 즉시 알림 + 자동 추가
-    let _lastReqKeys = null;
-    window._fbWatch('requests/'+dateKey, (reqData)=>{
-      if(!reqData) return;
-      const currentKeys = Object.keys(reqData);
-
-      // 초기 로드 시 기존 키 저장 (알림 없이)
-      if(_lastReqKeys === null) {
-        _lastReqKeys = new Set(currentKeys);
-        // 초기 로드 시 rows에 없는 신청건 자동 추가
-        currentKeys.forEach(k=>{
-          const req = reqData[k];
-          if(!req || rows.some(r=>r.fromRequest && r.name===req.name && r.addr===req.addr)) return;
-          addRequestToRows(req);
-        });
-        if(rows.length) { renderTable(); updateSeq(); saveRows(); }
-        return;
-      }
-
-      // 새로 추가된 키만 감지
-      const newKeys = currentKeys.filter(k=>!_lastReqKeys.has(k));
-      _lastReqKeys = new Set(currentKeys);
-      if(!newKeys.length) return;
-
-      // 새 신청 처리
-      let added = 0;
-      newKeys.forEach(k=>{
-        const req = reqData[k];
-        if(!req) return;
-        addRequestToRows(req);
-        added++;
-      });
-
-      if(added > 0) {
-        rows.forEach((x,i)=>x.seq=i+1);
-        saveRows(); renderTable(); updateSeq();
-        rebuildPreviewMarkers();
-
-        const req = reqData[newKeys[0]];
-        const msg = `🔔 새 배송 신청! ${req.store||''} · ${req.name} (${req.addr})`;
-
-        showSyncStatus(`🔔 새 배송 신청 ${added}건 추가됨!`);
-        setTimeout(()=>showSyncStatus(''), 5000);
-        toast(msg, 'ok');
-
-        // 브라우저 알림 (포그라운드)
-        if(Notification.permission === 'granted') {
-          new Notification('🛒 새 배송 신청!', {
-            body: `${req.name} / ${req.addr} (${req.time||''})`,
-            tag: 'new-request-'+Date.now()
-          });
-        }
-      }
-    });
-  }
+  attachDateWatches(dateKey);
 
   // 신청 데이터를 rows에 추가하는 헬퍼
   function addRequestToRows(req) {
@@ -1877,27 +2047,17 @@ function confirmVoiceFill() {
   toast('✨ 입력폼에 채워졌습니다 — 확인 후 추가하세요','ok');
 }
 async function findLocalMatches(query) {
-  let allDates = {};
-  if(window._fbGet) {
-    const fbRows = await window._fbGet('rows');
-    if(fbRows) allDates = fbRows;
-  }
-  Object.keys(localStorage).forEach(k=>{
-    if(k.startsWith('ds2_rows_')) {
-      const date = k.replace('ds2_rows_','');
-      if(!allDates[date]) {
-        try { allDates[date] = JSON.parse(localStorage.getItem(k)); } catch(e){}
-      }
-    }
-  });
-  const todayKeyStr = document.getElementById('fDate').value || todayKey();
-  allDates[todayKeyStr] = rows;
+  const allDates = collectHistoryDates(window._fbGet ? await window._fbGet('rows') : null);
+  const todayKeyStr = activeDateKey();
+  if(todayKeyStr) allDates[todayKeyStr] = safeRows(rows);
 
   const customerMap = {};
   Object.values(allDates).forEach(data=>{
-    (data||[]).filter(r=>r.groupFirst||!r.groupId).forEach(r=>{
-      const key = `${r.store}__${r.name}__${r.addr}`;
-      if(!customerMap[key]) customerMap[key]={store:r.store,name:r.name,addr:r.addr,phone:r.phone||'',gu:r.gu,count:0};
+    eachCustomerRow(data, (r, name)=>{
+      const store = textOf(r.store);
+      const addr = textOf(r.addr);
+      const key = `${store}__${name}__${addr}`;
+      if(!customerMap[key]) customerMap[key]={store, name, addr, phone:textOf(r.phone), gu:textOf(r.gu), count:0};
       customerMap[key].count++;
     });
   });
@@ -2125,7 +2285,7 @@ function addRow() {
   const box  = document.getElementById('fBox').value;
   const timeLabel = getTimeLabel();
 
-  if(!date)           return toast('날짜를 선택하세요','err');
+  if(!isValidDateKey(date)) return toast('날짜를 선택하세요','err');
   if(selStore===null) return toast('점포를 선택하세요','err');
   if(!name)           return toast('고객명을 입력하세요','err');
 
@@ -2202,16 +2362,19 @@ function setTableFilter(f) {
 }
 
 function getFilteredRows() {
-  if(_tableFilter==='all') return rows;
+  const list = safeRows(rows);
+  if(_tableFilter==='all') return list;
   const kw = _tableFilter==='am' ? '오전' : '오후';
-  return rows.filter(r=>(r.time||'').includes(kw));
+  return list.filter(r=>textOf(r.time).includes(kw));
 }
 function renderTable() {
   const tb = document.getElementById('tbody');
+  if(!tb) return;
+  if(!Array.isArray(rows) || rows.some(r=>!isDeliveryRow(r))) rows = safeRows(rows);
 
   // 필터 카운트 업데이트
-  const amCnt = rows.filter(r=>(r.time||'').includes('오전')&&(r.groupFirst||!r.groupId)).length;
-  const pmCnt = rows.filter(r=>(r.time||'').includes('오후')&&(r.groupFirst||!r.groupId)).length;
+  const amCnt = rows.filter(r=>textOf(r.time).includes('오전')&&(r.groupFirst||!r.groupId)).length;
+  const pmCnt = rows.filter(r=>textOf(r.time).includes('오후')&&(r.groupFirst||!r.groupId)).length;
   const el_all = document.getElementById('tfCntAll');
   const el_am  = document.getElementById('tfCntAM');
   const el_pm  = document.getElementById('tfCntPM');
@@ -2231,27 +2394,30 @@ function renderTable() {
       const isF = r.groupFirst;
       const gl = `border-left:3px solid ${isF?'var(--accent)':'#f0c0a8'};`;
       const isChecked = window._selectedIdx && window._selectedIdx.has(origIdx);
+      const timeText = textOf(r.time);
+      const nameText = textOf(r.name);
+      const itemText = textOf(r.item);
       return `<tr style="${isChecked?'background:#eff6ff;':''}" onclick="handleRowClick(event,${origIdx})" data-idx="${origIdx}">
         <td style="width:32px;text-align:center;" onclick="event.stopPropagation()">
           <input type="checkbox" class="row-chk" data-idx="${origIdx}" ${isChecked?'checked':''}
             onchange="toggleRowCheck(${origIdx},this.checked)"
             style="cursor:pointer;width:14px;height:14px;">
         </td>
-        <td style="${gl}font-size:.7rem;color:var(--muted);">${r.seq}</td>
-        <td style="font-size:.75rem;">${grp&&!isF?'':r.date}</td>
+        <td style="${gl}font-size:.7rem;color:var(--muted);">${r.seq ?? ''}</td>
+        <td style="font-size:.75rem;">${grp&&!isF?'':textOf(r.date)}</td>
         <td style="font-size:.72rem;font-weight:700;line-height:1.4;max-width:44px;">${
-          r.time && r.time!=='-'
-            ? r.time.replace(/(오전|오후)\s*/,'$1<br>')
+          timeText && timeText!=='-'
+            ? timeText.replace(/(오전|오후)\s*/,'$1<br>')
             : '-'
         }</td>
-        <td class="tc-store">${r.store}</td>
-        <td class="tc-name">${grp&&!isF?`<span style="color:var(--muted);font-size:.72rem;">↳${r.name}</span>`:r.name}</td>
-        <td style="font-weight:600;">📦 ${r.goods}${r.item&&r.item!=='-'?` <span style="font-size:.68rem;background:var(--ink2);color:#fff;padding:1px 5px;border-radius:8px;">${r.item}</span>`:''}</td>
-        <td class="tc-addr">${r.addr}</td>
+        <td class="tc-store">${textOf(r.store)}</td>
+        <td class="tc-name">${grp&&!isF?`<span style="color:var(--muted);font-size:.72rem;">↳${nameText}</span>`:nameText}</td>
+        <td style="font-weight:600;">📦 ${textOf(r.goods)}${itemText&&itemText!=='-'?` <span style="font-size:.68rem;background:var(--ink2);color:#fff;padding:1px 5px;border-radius:8px;">${itemText}</span>`:''}</td>
+        <td class="tc-addr">${textOf(r.addr)}</td>
         <td class="tc-amt">${r.amt!==''&&r.amt!==undefined?parseInt(r.amt,10).toLocaleString():''}</td>
-        <td style="font-size:.75rem;">${grp&&!isF?'':r.item||'-'}</td>
-        <td>${grp&&!isF?'':r.box}</td>
-        <td>${grp&&!isF?'':'<span class="gu-tag '+r.gu+'">'+r.gu+'</span>'}</td>
+        <td style="font-size:.75rem;">${grp&&!isF?'':itemText||'-'}</td>
+        <td>${grp&&!isF?'':textOf(r.box)}</td>
+        <td>${grp&&!isF?'':'<span class="gu-tag '+textOf(r.gu)+'">'+textOf(r.gu)+'</span>'}</td>
         <td>
           ${isF||!grp?`<div style="display:flex;gap:2px;">
             <button class="print-btn" onclick="editRow(${origIdx})" title="수정" style="color:#2563eb;">✏️</button>
@@ -2328,7 +2494,7 @@ async function bulkChangeDate() {
   const n = window._selectedIdx.size;
   if(!n) return;
   const newDate = prompt(`선택한 ${n}건의 날짜를 변경합니다.\n새 날짜를 입력하세요 (예: 2026-07-24):`);
-  if(!newDate || !/^\d{4}-\d{2}-\d{2}$/.test(newDate)) {
+  if(!isValidDateKey(newDate)) {
     if(newDate) toast('날짜 형식이 올바르지 않습니다 (예: 2026-07-24)','err');
     return;
   }
@@ -2391,7 +2557,7 @@ function editRow(i) {
   const firstR = grpRows[0];
 
   // ── 폼에 데이터 채우기 ──
-  document.getElementById('fDate').value  = firstR.date || '';
+  if(isValidDateKey(firstR.date)) document.getElementById('fDate').value = firstR.date;
   document.getElementById('fName').value  = firstR.name || '';
   document.getElementById('fPhone').value = firstR.phone || '';
   document.getElementById('fAmt').value   = firstR.amt !== '' ? firstR.amt : '';
@@ -2455,7 +2621,7 @@ function saveEdit() {
   const box   = document.getElementById('fBox').value;
   const timeLabel = getTimeLabel();
 
-  if(!date)           return toast('날짜를 선택하세요','err');
+  if(!isValidDateKey(date)) return toast('날짜를 선택하세요','err');
   if(selStore===null) return toast('점포를 선택하세요','err');
   if(!name)           return toast('고객명을 입력하세요','err');
   if(!goodsList.length) return toast('물품을 추가하세요','err');
@@ -2577,35 +2743,54 @@ function switchHistTab(idx) {
   renderHistContent();
 }
 
+function collectHistoryDates(fbRows) {
+  const allDates = {};
+  if(fbRows && typeof fbRows === 'object' && !Array.isArray(fbRows)) {
+    Object.keys(fbRows).forEach(date=>{
+      if(!isValidDateKey(date)) return;
+      const clean = safeRows(fbRows[date]);
+      if(clean.length) allDates[date] = clean;
+    });
+  }
+  Object.keys(localStorage).forEach(k=>{
+    if(!k.startsWith('ds2_rows_')) return;
+    const date = k.slice('ds2_rows_'.length);
+    if(!isValidDateKey(date) || allDates[date]) return;
+    const clean = safeRows(readLocalRows(date));
+    if(clean.length) allDates[date] = clean;
+  });
+  return allDates;
+}
+
+function histErrorHtml() {
+  return `<div style="text-align:center;padding:28px;color:var(--accent);">
+    <div style="font-size:1.5rem;margin-bottom:8px;">⚠️</div>
+    이전 주문을 불러오지 못했습니다.<br>
+    <span style="color:var(--muted);font-size:.8rem;">손상된 항목은 건너뛰고 다시 시도해 주세요.</span>
+    <div style="margin-top:12px;"><button class="hist-copy-btn" onclick="renderHistContent()">다시 시도</button></div>
+  </div>`;
+}
+
 async function renderHistContent() {
   const el = document.getElementById('histContent');
+  if(!el) return;
   el.innerHTML = `<div style="text-align:center;padding:20px;color:var(--muted);">⏳ 로드 중...</div>`;
 
-  // Firebase에서 모든 날짜 데이터 가져오기
-  let allDates = {};
-  if(window._fbGet) {
-    const fbRows = await window._fbGet('rows');
-    if(fbRows) allDates = fbRows;
+  try {
+    const fbRows = window._fbGet ? await window._fbGet('rows') : null;
+    const allDates = collectHistoryDates(fbRows);
+    const today = activeDateKey() || '';
+    const sortedDates = Object.keys(allDates)
+      .filter(d => d !== today && allDates[d] && allDates[d].length)
+      .sort((a,b) => b.localeCompare(a));
+
+    if(_histTab === 0) renderHistDates(sortedDates, allDates);
+    else if(_histTab === 1) renderHistRegulars(sortedDates, allDates);
+    else renderHistRecent(sortedDates, allDates);
+  } catch(e) {
+    console.error('이력 로드 실패:', e);
+    el.innerHTML = histErrorHtml();
   }
-  // localStorage도 병합
-  Object.keys(localStorage).forEach(k=>{
-    if(k.startsWith('ds2_rows_')) {
-      const date = k.replace('ds2_rows_','');
-      if(!allDates[date]) {
-        try { allDates[date] = JSON.parse(localStorage.getItem(k)); } catch(e){}
-      }
-    }
-  });
-
-  const today = document.getElementById('fDate').value || todayKey();
-  // 오늘 제외, 날짜 내림차순
-  const sortedDates = Object.keys(allDates)
-    .filter(d => d !== today && allDates[d] && allDates[d].length)
-    .sort((a,b) => b.localeCompare(a));
-
-  if(_histTab === 0) renderHistDates(sortedDates, allDates);
-  else if(_histTab === 1) renderHistRegulars(sortedDates, allDates);
-  else renderHistRecent(sortedDates, allDates);
 }
 
 // ── 탭0: 날짜별 복사 ──
@@ -2614,13 +2799,14 @@ function renderHistDates(dates, allDates) {
   if(!dates.length) { el.innerHTML=`<div style="text-align:center;padding:30px;color:var(--muted);">저장된 이전 데이터가 없습니다</div>`; return; }
 
   el.innerHTML = dates.map(d=>{
-    const data = allDates[d];
-    const cnt = [...new Set(data.filter(r=>r.groupFirst||!r.groupId).map(r=>r.name))].length;
-    const stores = [...new Set(data.map(r=>r.store))].join(', ');
+    const data = safeRows(allDates[d]);
+    const names = [];
+    eachCustomerRow(data, (r, name)=>{ if(!names.includes(name)) names.push(name); });
+    const stores = [...new Set(data.map(r=>textOf(r.store)).filter(Boolean))].join(', ');
     return `<div class="hist-item">
       <div class="hist-item-info">
         <div class="hist-item-title">📅 ${d}</div>
-        <div class="hist-item-sub">👤 ${cnt}명 · 🏪 ${stores}</div>
+        <div class="hist-item-sub">👤 ${names.length}명 · 🏪 ${stores}</div>
       </div>
       <button class="hist-copy-btn" onclick="copyDateData('${d}')">오늘로 복사</button>
     </div>`;
@@ -2631,20 +2817,21 @@ function renderHistDates(dates, allDates) {
 function renderHistRegulars(dates, allDates) {
   const el = document.getElementById('histContent');
 
-  // 고객별 주문 횟수 집계
+  // 고객별 주문 횟수 집계. 이름이 없거나 행이 배열이면 건너뛴다.
   const customerMap = {};
-  dates.forEach(d=>{
-    const data = allDates[d];
-    (data||[]).filter(r=>r.groupFirst||!r.groupId).forEach(r=>{
-      const key = `${r.store}__${r.name}__${r.addr}`;
-      if(!customerMap[key]) customerMap[key]={store:r.store,name:r.name,addr:r.addr,phone:r.phone||'',count:0,lastDate:d,sample:r};
+  (dates||[]).forEach(d=>{
+    eachCustomerRow(allDates[d], (r, name)=>{
+      const store = textOf(r.store);
+      const addr = textOf(r.addr);
+      const key = `${store}__${name}__${addr}`;
+      if(!customerMap[key]) customerMap[key]={store, name, addr, phone:textOf(r.phone), count:0, lastDate:d, sample:r};
       customerMap[key].count++;
+      if(d > customerMap[key].lastDate) customerMap[key].lastDate = d;
     });
   });
 
-  // 가나다 순 정렬 (이름 기준)
   const regulars = Object.values(customerMap)
-    .sort((a,b)=>a.name.localeCompare(b.name,'ko'));
+    .sort((a,b)=>textOf(a.name).localeCompare(textOf(b.name),'ko'));
 
   if(!regulars.length) {
     el.innerHTML=`<div style="text-align:center;padding:30px;color:var(--muted);">단골 고객 데이터가 없습니다</div>`;
@@ -2696,19 +2883,25 @@ function renderRegularList(list) {
 function filterRegulars(query) {
   const cnt = document.getElementById('regularCount');
   if(!window._regulars) return;
-  const q = query.trim().toLowerCase();
-  const filtered = q
-    ? window._regulars.filter(c=>
-        c.name.toLowerCase().includes(q) ||
-        c.addr.toLowerCase().includes(q) ||
-        c.store.toLowerCase().includes(q))
-    : window._regulars;
+  try {
+    const q = textOf(query).toLowerCase();
+    const filtered = q
+      ? window._regulars.filter(c=>{
+          const blob = (textOf(c.name)+' '+textOf(c.addr)+' '+textOf(c.store)).toLowerCase();
+          return blob.includes(q);
+        })
+      : window._regulars;
 
-  if(cnt) cnt.textContent = q
-    ? `검색 결과 ${filtered.length}명`
-    : `전체 ${window._regulars.length}명 · 가나다 순`;
+    if(cnt) cnt.textContent = q
+      ? `검색 결과 ${filtered.length}명`
+      : `전체 ${window._regulars.length}명 · 가나다 순`;
 
-  renderRegularList(filtered);
+    renderRegularList(filtered);
+  } catch(e) {
+    console.error('단골 검색 실패:', e);
+    const list = document.getElementById('regularList');
+    if(list) list.innerHTML = `<div style="text-align:center;padding:20px;color:var(--accent);">⚠️ 검색 중 오류가 발생했습니다</div>`;
+  }
 }
 
 // ── 탭2: 최근 전체 복사 ──
@@ -2717,8 +2910,9 @@ function renderHistRecent(dates, allDates) {
   if(!dates.length) { el.innerHTML=`<div style="text-align:center;padding:30px;color:var(--muted);">저장된 이전 데이터가 없습니다</div>`; return; }
 
   const recentDate = dates[0];
-  const data = allDates[recentDate];
-  const customers = [...new Set(data.filter(r=>r.groupFirst||!r.groupId).map(r=>r.name))];
+  const data = safeRows(allDates[recentDate]);
+  const customers = [];
+  eachCustomerRow(data, (r, name)=>{ if(!customers.includes(name)) customers.push(name); });
 
   el.innerHTML = `
     <div style="background:#f0f4ff;border-radius:8px;padding:12px;margin-bottom:10px;">
@@ -2729,7 +2923,9 @@ function renderHistRecent(dates, allDates) {
       </button>
     </div>` +
     dates.slice(1,6).map(d=>{
-      const cnt=[...new Set(allDates[d].filter(r=>r.groupFirst||!r.groupId).map(r=>r.name))].length;
+      const names=[];
+      eachCustomerRow(allDates[d], (r, name)=>{ if(!names.includes(name)) names.push(name); });
+      const cnt=names.length;
       return `<div class="hist-item">
         <div class="hist-item-info">
           <div class="hist-item-title">📅 ${d}</div>
@@ -2742,18 +2938,21 @@ function renderHistRecent(dates, allDates) {
 
 // ── 날짜 데이터를 오늘로 복사 ──
 async function copyDateData(fromDate) {
-  if(!confirm(`${fromDate} 데이터를 오늘 날짜(${document.getElementById('fDate').value})로 복사하시겠습니까?\n기존 오늘 데이터에 추가됩니다.`)) return;
+  const today = activeDateKey();
+  if(!today) return toast('오늘 날짜가 올바르지 않습니다','err');
+  if(!isValidDateKey(fromDate)) return toast('복사할 날짜가 올바르지 않습니다','err');
+  if(!confirm(`${fromDate} 데이터를 오늘 날짜(${today})로 복사하시겠습니까?\n기존 오늘 데이터에 추가됩니다.`)) return;
 
   let srcData = null;
   if(window._fbGet) srcData = await window._fbGet('rows/'+fromDate);
-  if(!srcData) srcData = JSON.parse(localStorage.getItem('ds2_rows_'+fromDate)||'[]');
-  if(!srcData||!srcData.length) return toast('복사할 데이터가 없습니다','err');
+  if(srcData == null) srcData = readLocalRows(fromDate) || [];
+  const { rows: srcRows, dropped } = normalizeRows(srcData);
+  if(!srcRows.length) return toast(dropped ? '정상 배송 행이 없어 복사하지 않았습니다' : '복사할 데이터가 없습니다','err');
 
-  const today = document.getElementById('fDate').value || todayKey();
   const baseSeq = rows.length;
   const groupMap = {}; // 기존 groupId → 새 groupId 매핑
 
-  const newRows = (Array.isArray(srcData)?srcData:Object.values(srcData)).map((r,i)=>{
+  const newRows = srcRows.map((r,i)=>{
     // groupId 재생성
     if(r.groupId) {
       if(!groupMap[r.groupId]) groupMap[r.groupId] = Date.now() + Math.random()*1000|0;
@@ -2825,18 +3024,10 @@ async function loadMonthData() {
   document.getElementById('mgr_delBtn').style.display = 'none';
   _mgrMonthDates = [];
 
-  let allRows = {};
-  if(window._fbGet) allRows = await window._fbGet('rows') || {};
-  Object.keys(localStorage).forEach(k=>{
-    if(k.startsWith('ds2_rows_')) {
-      const date = k.replace('ds2_rows_','');
-      if(!allRows[date]) {
-        try { allRows[date] = JSON.parse(localStorage.getItem(k)); } catch(e){}
-      }
-    }
-  });
+  try {
+  const allRows = collectHistoryDates(window._fbGet ? await window._fbGet('rows') : null);
 
-  const monthDates = Object.keys(allRows).filter(d=>d.startsWith(month)).sort();
+  const monthDates = Object.keys(allRows).filter(d=>isValidDateKey(d) && d.startsWith(month)).sort();
   if(!monthDates.length) {
     el.innerHTML = `<div style="text-align:center;padding:20px;color:var(--muted);"><div style="font-size:1.5rem;margin-bottom:8px;">📭</div><b>${month}</b> 데이터가 없습니다</div>`;
     return;
@@ -2845,11 +3036,12 @@ async function loadMonthData() {
 
   let totalRows=0, totalCustomers=0;
   const dateStats = monthDates.map(d=>{
-    const data = Array.isArray(allRows[d]) ? allRows[d] : Object.values(allRows[d]||{});
-    const customers = [...new Set(data.filter(r=>r.groupFirst||!r.groupId).map(r=>r.name))].length;
+    const data = safeRows(allRows[d]);
+    const names = [];
+    eachCustomerRow(data, (r, name)=>{ if(!names.includes(name)) names.push(name); });
     totalRows += data.length;
-    totalCustomers += customers;
-    return {date:d, count:data.length, customers};
+    totalCustomers += names.length;
+    return {date:d, count:data.length, customers:names.length};
   });
 
   el.innerHTML = `
@@ -2866,6 +3058,10 @@ async function loadMonthData() {
         </div>`).join('')}
     </div>`;
   document.getElementById('mgr_delBtn').style.display = 'block';
+  } catch(e) {
+    console.error('월별 데이터 로드 실패:', e);
+    el.innerHTML = `<div style="text-align:center;padding:20px;color:var(--accent);">⚠️ 데이터를 불러오지 못했습니다</div>`;
+  }
 }
 
 async function deleteMonthData() {
@@ -2880,6 +3076,7 @@ async function deleteMonthData() {
   el.innerHTML = '<div style="text-align:center;padding:16px;color:var(--muted);">⏳ 삭제 중...</div>';
 
   for(const date of _mgrMonthDates) {
+    if(!isValidDateKey(date)) continue;
     if(window._fbSet) {
       await window._fbSet('rows/'+date, null);
       await window._fbSet('done/'+date, null);
@@ -3042,10 +3239,16 @@ function clearAddrPreview() {
 window._syncCache = { done: null, order: null };
 
 function setupRouteSync(dateKey) {
-  if(!window._fbWatch) return;
+  if(!isValidDateKey(dateKey) || !window._fbWatch) {
+    stopWatch('done');
+    stopWatch('route_order');
+    return;
+  }
+  window._syncCache = { done: null, order: null };
 
   // ── 완료 상태 감지 ──
-  window._fbWatch('done/'+dateKey, (doneData)=>{
+  startWatch('done', 'done/'+dateKey, (doneData)=>{
+    if(document.getElementById('fDate').value !== dateKey) return;
     // 캐시에 저장 (동선 계산 전 도착해도 나중에 적용)
     window._syncCache.done = doneData;
 
@@ -3065,7 +3268,8 @@ function setupRouteSync(dateKey) {
   });
 
   // ── 동선 순서 감지 ──
-  window._fbWatch('route_order/'+dateKey, (orderData)=>{
+  startWatch('route_order', 'route_order/'+dateKey, (orderData)=>{
+    if(document.getElementById('fDate').value !== dateKey) return;
     // 캐시에 저장
     window._syncCache.order = orderData;
 
@@ -3082,6 +3286,7 @@ function applyRouteOrder(orderData, showNotify=false) {
 
   const reordered = [];
   orderArr.forEach(o=>{
+    if(!o || typeof o !== 'object') return;
     const found = pts.find(p=>p.row && p.row.seq===o.rowSeq);
     if(found) {
       found.done = o.done || false; // 순서와 함께 완료 상태도 동기화
@@ -3108,10 +3313,11 @@ let _driverMarker = null, _driverOverlay = null;
 let _driverTracking = false;
 
 // ── 관리자: 기사 위치 실시간 감지 ──
-function startDriverWatch() {
-  if(!window._fbWatch) return;
-  const dateKey = document.getElementById('fDate').value || todayKey();
-  window._fbWatch('driver_location/'+dateKey, (data)=>{
+function startDriverWatch(dateKey) {
+  const key = isValidDateKey(dateKey) ? dateKey : activeDateKey();
+  if(!key || !window._fbWatch) { stopWatch('driver'); return; }
+  startWatch('driver', 'driver_location/'+key, (data)=>{
+    if(document.getElementById('fDate').value !== key) return;
     if(!data) {
       updateDriverStatus('미연결');
       return;
@@ -3173,7 +3379,8 @@ function toggleDriverTracking() {
 
 // ── 기사님 위치 전송 링크 공유 ──
 function shareDriverLink() {
-  const dateKey = document.getElementById('fDate').value || todayKey();
+  const dateKey = activeDateKey();
+  if(!dateKey) return toast('날짜를 선택하세요','err');
   const url = `https://sketchkim-hub.github.io/delivery/driver.html?date=${dateKey}`;
   const txt = `🚐 배송 위치 전송 링크\n${url}\n\n위 링크를 열고 "위치 전송 시작" 버튼을 눌러주세요.`;
   if(navigator.share) {
@@ -3745,10 +3952,10 @@ async function calcRoute() {
   window._optRoute={depart:DEPART,points:delivOnly};
   window._badList=bad;
 
-  const dateKey2 = document.getElementById('fDate').value || todayKey();
+  const dateKey2 = activeDateKey();
 
   // Firebase에서 저장된 동선 순서 복원
-  if(window._fbGet) {
+  if(dateKey2 && window._fbGet) {
     const savedOrder = await window._fbGet('route_order/'+dateKey2);
     if(savedOrder) {
       const orderArr = Array.isArray(savedOrder) ? savedOrder : Object.values(savedOrder);
@@ -4038,7 +4245,8 @@ async function toggleDone(idx) {
   pts[idx].done = !pts[idx].done;
 
   // Firebase에 완료 상태 저장
-  const dateKey = document.getElementById('fDate').value || todayKey();
+  const dateKey = activeDateKey();
+  if(!dateKey) { toast('날짜가 올바르지 않아 저장하지 않았습니다','err'); return; }
   const doneStatus = {};
   pts.forEach((p,i) => { if(p.done) doneStatus[i] = true; });
 
@@ -4125,7 +4333,8 @@ async function moveRoute(idx, dir) {
 // ── 동선 순서 저장 ──
 async function saveRouteOrder() {
   if(!window._optRoute||!window._fbSet) return;
-  const dateKey = document.getElementById('fDate').value || todayKey();
+  const dateKey = activeDateKey();
+  if(!dateKey) { toast('날짜가 올바르지 않아 저장하지 않았습니다','err'); return; }
   // 좌표+row 인덱스만 저장 (최소한의 데이터)
   const order = window._optRoute.points.map(p=>({
     lat: p.lat, lng: p.lng,

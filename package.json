@@ -1,0 +1,11 @@
+{
+  "name": "delivery",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node test/date-guards.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}
